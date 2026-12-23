@@ -1511,6 +1511,58 @@ function save(){
   notifyLiveUpdate();
   return result;
 }
+/* Chat send transaction: always resolve the current thread, then persist only
+   the relevant chat store. Never discard the composer on a failed write. */
+function clCommitChatMessage(kind,key,message,editId=''){
+  const storageKey=kind==='direct'?'clDirectChats':'clTaskWorkspaces';
+  try{
+    const raw=localStorage.getItem(storageKey);
+    const stored=raw?JSON.parse(raw):{};
+    if(!stored||typeof stored!=='object'||Array.isArray(stored))throw new Error('Invalid chat storage');
+    const workspace=kind==='project'?getTaskWorkspace(key):null;
+    const live=kind==='direct'?(directChats[key]||[]):workspace.messages;
+    const persisted=kind==='direct'?stored[key]:stored[key]?.messages;
+    const merged=Array.isArray(persisted)?persisted.map(m=>({...m})):[];
+    const identity=(m,i)=>m.id||JSON.stringify([i,m.sender,m.time,m.text]);
+    const indices=new Map(merged.map((m,i)=>[identity(m,i),i]));
+    (Array.isArray(live)?live:[]).forEach((m,i)=>{
+      const id=identity(m,i);
+      if(!indices.has(id)){indices.set(id,merged.length);merged.push({...m});}
+      else{
+        const j=indices.get(id), old=merged[j];
+        merged[j]=Number(m.editedAt||0)>=Number(old.editedAt||0)?{...old,...m}:{...m,...old};
+      }
+    });
+    if(editId){
+      const i=merged.findIndex(m=>m.id===editId);
+      if(i<0||merged[i].sender!==me?.u)throw new Error('Message no longer available');
+      merged[i]={...merged[i],...message};
+    }else{
+      const now=Date.now();
+      merged.push({...message,createdAt:message.createdAt||now,sentAt:now,deliveryState:'sent'});
+    }
+    if(kind==='direct')stored[key]=merged;
+    else stored[key]={...(stored[key]||workspace),messages:merged};
+    localStorage.setItem(storageKey,JSON.stringify(stored));
+    // Update the live thread only after the browser confirms the write.
+    if(kind==='direct')directChats[key]=merged;
+    else getTaskWorkspace(key).messages=merged;
+    return true;
+  }catch(error){
+    console.error('CargoLink chat save failed:',error);
+    showRequirementToast(L==='zh'?'消息未保存，请检查浏览器储存空间后重试。':'Message not saved. Please check browser storage and try again.');
+    return false;
+  }
+}
+function clFinishChatSend(input,redraw,inputId){
+  if(input)input.value='';
+  // Do not let a failure in an unrelated UI refresh prevent a committed message
+  // from being displayed. Other tabs are notified through the existing channel.
+  try{notifyLiveUpdate();}catch(error){console.warn('CargoLink chat sync refresh:',error);}
+  redraw();
+  const next=document.getElementById(inputId);
+  if(next)next.focus({preventScroll:true});
+}
 function loadLiveState(){
   return serializeAppState();
 }
@@ -3908,8 +3960,8 @@ function renderGlobalChat(){
 
   let thread=[];
   if(selectedEntry?.type==='direct'){
-    thread=getDirectChatThread(selectedEntry.user.u);
     markDirectThreadRead(selectedEntry.user.u);
+    thread=getDirectChatThread(selectedEntry.user.u);
   }else if(selectedEntry?.type==='group'){
     thread=getGroupChatThread(selectedEntry.group.id);
     markGroupChatRead(selectedEntry.group.id);
@@ -3934,7 +3986,7 @@ function renderGlobalChat(){
         </div>
         <form id="globalChatForm" class="globalChatComposer">
           <textarea id="globalChatInput" placeholder="${tr('typeDirectMessage')}" required></textarea>
-          <button class="btn">${tr('sendMessage')}</button>
+          <button class="btn" type="submit">${tr('sendMessage')}</button>
         </form>
       </div>`
     : `<div class="globalChatEmpty">${entries.length?tr('noConversationSelected'):tr('noMatchingAccounts')}</div>`;
@@ -3973,8 +4025,14 @@ function renderGlobalChat(){
       const text=input?.value.trim()||'';
       if(!text || !selectedEntry) return;
       const message={id:`DM-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,sender:me.u,text,time:nowStamp()};
-      if(selectedEntry.type==='group') getGroupChatThread(selectedEntry.group.id).push(message);
-      else thread.push(message);
+      if(selectedEntry.type==='direct'){
+        const recipient=selectedEntry.user.u;
+        if(activeDirectChatUser!==recipient||!canChatWithUser(getUserRecord(recipient)))return;
+        if(!clCommitChatMessage('direct',directChatThreadId(me.u,recipient),message))return;
+        clFinishChatSend(input,()=>renderGlobalChat(),'globalChatInput');
+        return;
+      }
+      getGroupChatThread(selectedEntry.group.id).push(message);
       pauseLiveSync();
       save();
       renderGlobalChat();
@@ -6156,7 +6214,7 @@ function taskWorkspaceHTML(){
   const topRowClass=isLogisticsUser()?' cargoHalfLogistics':'';
   const topRowStyle=isLogisticsUser()?'':(summarySide?'':'style="grid-template-columns:minmax(0,1fr)"');
   const latestSection=summarySide||itemsSection?`<div class="cargoUpdateTopRow${topRowClass}" ${topRowStyle}><div class="cargoProgressPanel"><div class="cargoProgressSummary"><div class="cargoUpdateCard"><div class="cargoUpdateCardHead"><b>${tr('currentCargoStage')}</b>${canViewProjectUpdates(task)?`<button class="btn mini alt" type="button" onclick="openCargoUpdatesModal()">${tr('viewAllUpdates')}</button>`:''}</div><small>${tr(taskCargoStageKey(taskCargoStatus(task)))}<br>${tr('cargoUpdatedAt')}: ${escapeHtml(task.cargoUpdatedAt||task.createdAt||'')}</small></div>${itemsSection}</div></div>${summarySide||''}</div>`:'';
-  return `<div class="taskSummaryBar"><div class="card"><div class="workspaceHeaderRow"><div class="workspaceSummaryMain"><div class="panelTitle"><h3>${task.projectId} · ${task.title}</h3><p>${tr('projectWorkspace')}</p></div><div class="taskMeta"><span>${tr('taskDeadline')}: ${task.deadline}</span><span>${tr('assignedOffice')}: ${escapeHtml(displayOfficeList(task.assignedOffice||task.targetOffices||'-'))}</span><span>${tr('createdBy')}: ${task.createdBy}</span><span>${tr('projectScope')}: ${workTypeLabel(task)}</span></div></div><div class="workspaceSummaryActions"><button class="btn mini alt" onclick="openTaskKeyInfoModal()">${tr('keyInformation')}</button><button class="btn mini alt" onclick="openParticipantsModal()">${tr('viewParticipants')}</button><button class="btn mini" onclick="backToTasksPage()">${tr('backToTasks')}</button></div></div>${canViewProjectStageTracker(task)?taskCargoTrackerHTML(task):''}${canViewProjectProgress(task)?taskProgressHTML(task):''}<div class="cargoUpdateLayout">${latestSection||''}<div class="cargoWorkspaceBlock">${task.details?`<div class="cargoUpdateCard"><b>${tr('taskDetails')}</b><small>${escapeHtml(task.details)}</small></div>`:''}</div></div></div><div class="workspaceGrid"><div class="card chatShell"><div class="chatTopBar"><div class="panelTitle"><h3>${tr('taskCommunication')}</h3><p>${tr('sharedVisible')}</p></div><div id="taskSearchWrap" class="chatSearchMini"><span class="searchMiniIcon">🔎</span><input id="taskSearchInput" placeholder="${tr('searchWorkspacePh')}" aria-label="${tr('search')}"></div></div><div id="chatMessagesBox" class="chatMessages">${workspace.messages.length?workspace.messages.map((msg,idx)=>`<div class="chatMessageRow searchableTaskMessage ${msg.sender===me.u?'mine':''}" data-search="${escapeHtml(`${msg.sender} ${msg.text||''} ${chatUserMeta(msg.sender)}`)}"><div class="chatMessageAvatar">${escapeHtml(String(msg.sender||'?').slice(0,1).toUpperCase())}</div><div class="chatMessageBubble"><b>${escapeHtml(msg.sender||'')}</b><span class="chatUserMeta">${escapeHtml(chatUserMeta(msg.sender))}</span><div>${escapeHtml(msg.text||'').split('\n').join('<br>')}</div><small>${escapeHtml(msg.time||'')}</small></div></div>`).join(''):`<div class="globalChatEmpty">${tr('noMessages')}</div>`}</div><form id="taskMessageForm" class="chatInputBar"><textarea id="taskMessageInput" placeholder="${tr('messagePlaceholder')}" required></textarea><button class="btn">${tr('sendMessage')}</button></form></div><div class="card explorerShell explorerSimple"><div class="explorerSimpleHeader"><div class="panelTitle"><h3>${tr('fileExplorer')}</h3><p>${tr('sharedDrive')}</p></div><div class="explorerPrimaryActions"><button class="btn mini alt" type="button" onclick="focusWorkspaceFolderName()">＋ ${explorerText('createFolder')}</button><input id="workspaceFileInput" class="hiddenFileInput" type="file" multiple><button class="btn mini" type="button" onclick="triggerWorkspaceUpload()">⬆ ${explorerText('uploadFiles')}</button></div></div>${workspaceNewFolderOpen?`<div class="explorerNewFolderBar"><span>📁</span><input id="workspaceFolderName" placeholder="${tr('folderNamePh')}" onkeydown="if(event.key==='Enter'){event.preventDefault();document.querySelector('#createFolderBtn')?.click()}"><button id="createFolderBtn" class="btn mini" type="button">${explorerText('createFolder')}</button><button class="btn mini alt" type="button" onclick="closeWorkspaceNewFolder()">${explorerText('cancel')}</button></div>`:''}<div class="explorerLocationBar"><div class="explorerNavGroup"><button class="explorerIconBtn" type="button" title="${tr('homeFolder')}" onclick="openWorkspaceFolder('root')">⌂</button><button class="explorerIconBtn" type="button" title="${tr('goBack')}" onclick="workspaceGoBack()" ${workspaceNavIndex<=0?'disabled':''}>←</button><button class="explorerIconBtn" type="button" title="${tr('goUp')}" onclick="workspaceGoUp()" ${currentWorkspaceFolderId==='root'?'disabled':''}>↑</button></div><div class="breadcrumb explorerSimpleBreadcrumb">${breadcrumbs}</div></div><div class="explorerSearchRow"><div class="explorerSearchField"><span class="searchMiniIcon">🔎</span><input id="workspaceFileSearchInput" value="${escapeHtml(workspaceFileSearch)}" placeholder="${explorerText('searchAll')}" oninput="setWorkspaceFileSearch(this.value)">${workspaceFileSearch?`<button class="explorerSearchClear" type="button" title="${tr('clearSearch')}" onclick="clearWorkspaceFileSearch()">×</button>`:''}</div><select id="workspaceSortSelect" class="explorerSortSelect" onchange="setWorkspaceSortMode(this.value)"><option value="name" ${workspaceSortMode==='name'?'selected':''}>${tr('sortName')}</option><option value="newest" ${workspaceSortMode==='newest'?'selected':''}>${tr('sortNewest')}</option><option value="type" ${workspaceSortMode==='type'?'selected':''}>${tr('sortType')}</option></select></div><div class="explorerSimpleBody"><aside class="explorerSidebar"><div class="explorerSidebarTitle">${explorerText('folderList')}</div><div class="treeNode explorerRootNode ${currentWorkspaceFolderId==='root'?'active':''}" onclick="openWorkspaceFolder('root')" ondragover="event.preventDefault()" ondrop="dropWorkspaceItem(event,'root')"><span class="treeToggle treeToggleBlank"></span><span class="treeFolderIcon">📂</span><span class="treeLabel">${explorerText('projectFiles')}</span><span class="treeItemCount">${workspace.files.filter(item=>(item.parentId||'root')==='root').length}</span></div><div class="explorerProjectName">${escapeHtml(workspaceRootLabel())}</div><div class="explorerTreeSimple">${renderFolderTree(workspace)}</div></aside><section class="explorerMainPane"><div class="explorerPaneHeader"><div class="explorerPaneTitle"><b>${q?tr('searchResults'):escapeHtml(cl37FolderLabel(currentFolder.name))}</b><small>${q?explorerText('searchAll'):escapeHtml(trail.map(part=>cl37FolderLabel(part.name)).join(' / '))}</small></div><span class="fileCountBadge">${visibleItems.length}</span></div><div class="explorerListHeader"><span>${explorerText('filesAndFolders')}</span><span></span></div><div class="explorerDropZone" ondragover="workspaceDragOver(event)" ondragleave="workspaceDragLeave(event)" ondrop="workspaceDropZoneDrop(event)"><div class="explorerDropOverlay">📥<br>${explorerText('dragHint')}</div><div class="fileTable explorerSimpleList">${filesHtml}</div></div><div class="explorerKeyboardHint">${explorerText('dragHint')}</div></section></div></div></div></div>`
+  return `<div class="taskSummaryBar"><div class="card"><div class="workspaceHeaderRow"><div class="workspaceSummaryMain"><div class="panelTitle"><h3>${task.projectId} · ${task.title}</h3><p>${tr('projectWorkspace')}</p></div><div class="taskMeta"><span>${tr('taskDeadline')}: ${task.deadline}</span><span>${tr('assignedOffice')}: ${escapeHtml(displayOfficeList(task.assignedOffice||task.targetOffices||'-'))}</span><span>${tr('createdBy')}: ${task.createdBy}</span><span>${tr('projectScope')}: ${workTypeLabel(task)}</span></div></div><div class="workspaceSummaryActions"><button class="btn mini alt" onclick="openTaskKeyInfoModal()">${tr('keyInformation')}</button><button class="btn mini alt" onclick="openParticipantsModal()">${tr('viewParticipants')}</button><button class="btn mini" onclick="backToTasksPage()">${tr('backToTasks')}</button></div></div>${canViewProjectStageTracker(task)?taskCargoTrackerHTML(task):''}${canViewProjectProgress(task)?taskProgressHTML(task):''}<div class="cargoUpdateLayout">${latestSection||''}<div class="cargoWorkspaceBlock">${task.details?`<div class="cargoUpdateCard"><b>${tr('taskDetails')}</b><small>${escapeHtml(task.details)}</small></div>`:''}</div></div></div><div class="workspaceGrid"><div class="card chatShell"><div class="chatTopBar"><div class="panelTitle"><h3>${tr('taskCommunication')}</h3><p>${tr('sharedVisible')}</p></div><div id="taskSearchWrap" class="chatSearchMini"><span class="searchMiniIcon">🔎</span><input id="taskSearchInput" placeholder="${tr('searchWorkspacePh')}" aria-label="${tr('search')}"></div></div><div id="chatMessagesBox" class="chatMessages">${workspace.messages.length?workspace.messages.map((msg,idx)=>`<div class="chatMessageRow searchableTaskMessage ${msg.sender===me.u?'mine':''}" data-search="${escapeHtml(`${msg.sender} ${msg.text||''} ${chatUserMeta(msg.sender)}`)}"><div class="chatMessageAvatar">${escapeHtml(String(msg.sender||'?').slice(0,1).toUpperCase())}</div><div class="chatMessageBubble"><b>${escapeHtml(msg.sender||'')}</b><span class="chatUserMeta">${escapeHtml(chatUserMeta(msg.sender))}</span><div>${escapeHtml(msg.text||'').split('\n').join('<br>')}</div><small>${escapeHtml(msg.time||'')}</small></div></div>`).join(''):`<div class="globalChatEmpty">${tr('noMessages')}</div>`}</div><form id="taskMessageForm" class="chatInputBar"><textarea id="taskMessageInput" placeholder="${tr('messagePlaceholder')}" required></textarea><button class="btn" type="submit">${tr('sendMessage')}</button></form></div><div class="card explorerShell explorerSimple"><div class="explorerSimpleHeader"><div class="panelTitle"><h3>${tr('fileExplorer')}</h3><p>${tr('sharedDrive')}</p></div><div class="explorerPrimaryActions"><button class="btn mini alt" type="button" onclick="focusWorkspaceFolderName()">＋ ${explorerText('createFolder')}</button><input id="workspaceFileInput" class="hiddenFileInput" type="file" multiple><button class="btn mini" type="button" onclick="triggerWorkspaceUpload()">⬆ ${explorerText('uploadFiles')}</button></div></div>${workspaceNewFolderOpen?`<div class="explorerNewFolderBar"><span>📁</span><input id="workspaceFolderName" placeholder="${tr('folderNamePh')}" onkeydown="if(event.key==='Enter'){event.preventDefault();document.querySelector('#createFolderBtn')?.click()}"><button id="createFolderBtn" class="btn mini" type="button">${explorerText('createFolder')}</button><button class="btn mini alt" type="button" onclick="closeWorkspaceNewFolder()">${explorerText('cancel')}</button></div>`:''}<div class="explorerLocationBar"><div class="explorerNavGroup"><button class="explorerIconBtn" type="button" title="${tr('homeFolder')}" onclick="openWorkspaceFolder('root')">⌂</button><button class="explorerIconBtn" type="button" title="${tr('goBack')}" onclick="workspaceGoBack()" ${workspaceNavIndex<=0?'disabled':''}>←</button><button class="explorerIconBtn" type="button" title="${tr('goUp')}" onclick="workspaceGoUp()" ${currentWorkspaceFolderId==='root'?'disabled':''}>↑</button></div><div class="breadcrumb explorerSimpleBreadcrumb">${breadcrumbs}</div></div><div class="explorerSearchRow"><div class="explorerSearchField"><span class="searchMiniIcon">🔎</span><input id="workspaceFileSearchInput" value="${escapeHtml(workspaceFileSearch)}" placeholder="${explorerText('searchAll')}" oninput="setWorkspaceFileSearch(this.value)">${workspaceFileSearch?`<button class="explorerSearchClear" type="button" title="${tr('clearSearch')}" onclick="clearWorkspaceFileSearch()">×</button>`:''}</div><select id="workspaceSortSelect" class="explorerSortSelect" onchange="setWorkspaceSortMode(this.value)"><option value="name" ${workspaceSortMode==='name'?'selected':''}>${tr('sortName')}</option><option value="newest" ${workspaceSortMode==='newest'?'selected':''}>${tr('sortNewest')}</option><option value="type" ${workspaceSortMode==='type'?'selected':''}>${tr('sortType')}</option></select></div><div class="explorerSimpleBody"><aside class="explorerSidebar"><div class="explorerSidebarTitle">${explorerText('folderList')}</div><div class="treeNode explorerRootNode ${currentWorkspaceFolderId==='root'?'active':''}" onclick="openWorkspaceFolder('root')" ondragover="event.preventDefault()" ondrop="dropWorkspaceItem(event,'root')"><span class="treeToggle treeToggleBlank"></span><span class="treeFolderIcon">📂</span><span class="treeLabel">${explorerText('projectFiles')}</span><span class="treeItemCount">${workspace.files.filter(item=>(item.parentId||'root')==='root').length}</span></div><div class="explorerProjectName">${escapeHtml(workspaceRootLabel())}</div><div class="explorerTreeSimple">${renderFolderTree(workspace)}</div></aside><section class="explorerMainPane"><div class="explorerPaneHeader"><div class="explorerPaneTitle"><b>${q?tr('searchResults'):escapeHtml(cl37FolderLabel(currentFolder.name))}</b><small>${q?explorerText('searchAll'):escapeHtml(trail.map(part=>cl37FolderLabel(part.name)).join(' / '))}</small></div><span class="fileCountBadge">${visibleItems.length}</span></div><div class="explorerListHeader"><span>${explorerText('filesAndFolders')}</span><span></span></div><div class="explorerDropZone" ondragover="workspaceDragOver(event)" ondragleave="workspaceDragLeave(event)" ondrop="workspaceDropZoneDrop(event)"><div class="explorerDropOverlay">📥<br>${explorerText('dragHint')}</div><div class="fileTable explorerSimpleList">${filesHtml}</div></div><div class="explorerKeyboardHint">${explorerText('dragHint')}</div></section></div></div></div></div>`
 }
 function openTaskWorkspace(taskId){currentTaskRoomId=taskId;currentWorkspaceFolderId='root';currentTaskSearch='';workspaceFileSearch='';workspaceSortMode='name';workspaceNavHistory=['root'];workspaceNavIndex=0;workspaceNewFolderOpen=false;page='taskRoom';persistViewState();renderAdmin('taskRoom')}
 function backToTasksPage(){currentTaskRoomId=null;currentWorkspaceFolderId='root';currentTaskSearch='';workspaceFileSearch='';workspaceNavHistory=['root'];workspaceNavIndex=0;workspaceNewFolderOpen=false;dashboardStageFilter='';ongoingTaskFilter='all';page='ongoing';persistViewState();renderAdmin('ongoing')}
@@ -6725,10 +6783,10 @@ function bindTaskWorkspaceForms(){
       const input=$('#taskMessageInput');
       const text=input?.value.trim()||'';
       if(!text)return;
-      workspace.messages.push({id:`MSG-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,sender:me.u,text,time:nowStamp()});
-      pauseLiveSync();
-      save();
-      renderAdmin('taskRoom');
+      const active=currentTaskRoom();
+      if(!active||active.groupId!==task.groupId)return;
+      if(!clCommitChatMessage('project',active.groupId,{id:`MSG-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,sender:me.u,text,time:nowStamp()}))return;
+      clFinishChatSend(input,()=>renderAdmin('taskRoom',{preserveScroll:true,animate:false}),'taskMessageInput');
     };
     bindEnterToSend($('#taskMessageInput'),messageForm);
     const input=$('#taskMessageInput');
@@ -9451,30 +9509,28 @@ let taskMessageEditGroup='';
       event.preventDefault();
       const text=input.value.trim();
       if(!text)return;
-      const mentions=extractProjectMentions(text,task);
+      const active=currentTaskRoom();
+      if(!active||active.groupId!==task.groupId)return;
+      const key=active.groupId;
+      const mentions=extractProjectMentions(text,active);
       if(taskMessageEditId){
-        const message=taskMessageById(workspace,taskMessageEditId);
+        const message=taskMessageById(getTaskWorkspace(key),taskMessageEditId);
         if(!message||message.sender!==me?.u){showRequirementToast(tr('editOwnMessageOnly'));cancelTaskMessageEdit();return;}
         if(!canEditTaskMessage(message)){showRequirementToast(tr('editWindowExpired'));cancelTaskMessageEdit();return;}
-        message.text=text;
-        message.mentions=mentions;
-        message.editedAt=Date.now();
-        message.editedTime=nowStamp();
+        if(!clCommitChatMessage('project',key,{text,mentions,editedAt:Date.now(),editedTime:nowStamp()},taskMessageEditId))return;
       }else{
-        workspace.messages.push({
+        if(!clCommitChatMessage('project',key,{
           id:`MSG-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
           sender:me.u,
           text,
           time:nowStamp(),
           createdAt:Date.now(),
           mentions
-        });
+        }))return;
       }
       taskMessageEditId='';
       taskMessageEditGroup='';
-      pauseLiveSync();
-      save();
-      renderAdmin('taskRoom',{preserveScroll:true,animate:false});
+      clFinishChatSend(input,()=>renderAdmin('taskRoom',{preserveScroll:true,animate:false}),'taskMessageInput');
     };
   }
   function enhanceProjectChat(){
