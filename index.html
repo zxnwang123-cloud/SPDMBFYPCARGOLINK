@@ -4554,7 +4554,14 @@ function taskWorkspaceSummarySideHTML(task){
       return `<div class="workspaceSummarySide"><div class="workUpdateCard"><h4>${tr('arrivalDetailsTitle')}</h4><p>${tr('arrivalDetailsSub')}</p><div id="finalDeliveryMsg" class="msg"></div><form id="finalDeliveryForm" class="workUpdateForm"><div class="group full"><label>${tr('estimatedArrivalTime')}</label><input id="arrivalEtaInput" type="date" value="${escapeHtml(finalDeliveryUpdate.eta||'')}"></div><div class="group full"><label>${tr('destinationCountry')}</label><input id="arrivalDestinationCountry" data-p="destinationCountryPh" placeholder="${tr('destinationCountryPh')}" value="${escapeHtml(finalDeliveryUpdate.destinationCountry||task.destinationCountry||'')}" required></div><div class="group full"><label>${tr('destinationPort')}</label><input id="arrivalDestinationPort" data-p="destinationPortPh" placeholder="${tr('destinationPortPh')}" value="${escapeHtml(finalDeliveryUpdate.destinationPort||'')}" required></div><div class="group full"><label>${tr('uploadBillOfLading')} *</label><div class="filePickerRow"><input id="arrivalBillOfLadingInput" class="hiddenFileInput" type="file"><label class="filePickerLabel" for="arrivalBillOfLadingInput"><span>📎 ${tr('uploadBillOfLading')}</span></label><div id="arrivalPickedFileName" class="pickedFileName">${escapeHtml(finalDeliveryUpdate.pendingBillOfLadingName||finalDeliveryUpdate.billOfLadingName||'')}</div></div>${finalDeliveryUpdate.billOfLadingDataUrl?`<div class="fileActions" style="padding-left:0;margin-top:8px"><span class="muted">${tr('currentBillOfLading')}: ${escapeHtml(finalDeliveryUpdate.billOfLadingName||'')}</span><a class="btn mini" href="${finalDeliveryUpdate.billOfLadingDataUrl}" download="${encodeURIComponent(finalDeliveryUpdate.billOfLadingName||'Bill of Lading')}">${tr('downloadBillOfLading')}</a></div>`:''}</div><button class="btn full" type="submit">${tr('confirmArrivalDetails')}</button></form></div></div>`;
     }
     if(shouldShowPickupUpdateForm(task)){
-      if(pickupUpdate?.confirmedByLogistics)return '';
+      if(pickupUpdate?.confirmedByLogistics){
+        // Keep the next step visible. The Logistics team must not confirm
+        // physical collection on behalf of Manufacturing.
+        const pickupDrivers=normalizePickupDrivers(pickupUpdate);
+        const waitingTitle=L==='zh'?'提货资料已保存 · 等待生产部确认':'Pickup Saved · Awaiting Manufacturing Confirmation';
+        const waitingDetails=L==='zh'?'物流提货安排已确认。生产部在货物实际提走后确认提货，项目才会进入运输中阶段。':'Logistics pickup details are confirmed. Manufacturing must confirm physical collection before the project advances to In Transit.';
+        return `<div class="workspaceSummarySide"><div class="workUpdateCard"><h4>${waitingTitle}</h4><p>${waitingDetails}</p><div class="taskRequirements"><div class="requirementCard"><div class="requirementMetrics"><span>${tr('pickupDate')}: ${escapeHtml(pickupUpdate.pickupDate||'-')}</span>${pickupDrivers.filter(driver=>driver.driverName).map((driver,index)=>`<span>${tr('driverName')} ${index+1}: ${escapeHtml(driver.driverName)}</span><span>${tr('containerNumber')}: ${escapeHtml(driver.containerNumber||'-')}</span>`).join('')}</div></div></div></div></div>`;
+      }
       const pickupDrivers=normalizePickupDrivers(pickupUpdate);
       return `<div class="workspaceSummarySide"><div class="workUpdateCard"><h4>${tr('pickupDetailsTitle')}</h4><p>${tr('pickupDetailsSub')}</p><div id="logisticsWorkMsg" class="msg"></div><form id="logisticsPickupForm" class="workUpdateForm"><div class="group full"><label>${tr('driverDetails')}</label><div id="pickupDriversWrap" class="itemRepeater">${renderPickupDriverRows(pickupDrivers)}</div><button type="button" class="btn mini alt" style="margin-top:10px" onclick="addPickupDriverRow()">${tr('addMoreDriver')}</button></div><div class="group full"><label>${tr('pickupDate')}</label><input id="pickupDateInput" type="date" value="${escapeHtml(pickupUpdate.pickupDate||'')}" required></div><button class="btn full" type="submit">${tr('confirmPickupUpdate')}</button></form></div></div>`;
     }
@@ -4768,39 +4775,97 @@ async function updateLogisticsWork(taskId){
   }
 }
 function updatePickupWork(taskId){
+  // A confirmed pickup is a handover to Manufacturing, not an automatic
+  // transition to In Transit. That happens after physical collection.
+  if(window.__clPickupSubmitting)return false;
   const task=salesProjectTasks.find(t=>t.id===taskId);
-  if(!canUpdateLogisticsWork(task))return;
-  const drivers=collectPickupDrivers();
-  const primaryDriver=drivers[0]||{};
+  if(!canUpdateLogisticsWork(task)||!shouldShowPickupUpdateForm(task))return false;
+  if(currentPickupUpdate(task)?.confirmedByLogistics){
+    renderAdmin('taskRoom',{preserveScroll:true,animate:false});
+    return true;
+  }
+  const form=$('#logisticsPickupForm');
+  if(!form||!form.checkValidity()){
+    form?.reportValidity();
+    return false;
+  }
+  // Capture EVERY row. Previously incomplete rows were silently discarded,
+  // and the save result was never checked before the form disappeared.
+  const drivers=collectPickupDrivers(true);
+  const pickupDate=$('#pickupDateInput')?.value||'';
+  if(!drivers.length||!pickupDate||drivers.some(driver=>
+    !driver.driverName||!driver.licensePlateNumber||!driver.driverPhoneNumber||
+    !driver.containerNumber||!driver.sealNumber)){
+    const notice=L==='zh'?'请填写所有司机资料及提货日期。':'Enter every driver detail and the pickup date before confirming.';
+    showMsg($('#logisticsWorkMsg'),notice);
+    showRequirementToast(notice);
+    return false;
+  }
+  const submitButton=form.querySelector('button[type="submit"]');
+  window.__clPickupSubmitting=true;
+  if(submitButton){submitButton.disabled=true;submitButton.setAttribute('aria-busy','true');}
+  const groupKey=taskGroupKey(task);
+  const primaryDriver=drivers[0];
   const update={
-    drivers,
-    driverName:primaryDriver.driverName||'',
-    licensePlateNumber:primaryDriver.licensePlateNumber||'',
-    driverPhoneNumber:primaryDriver.driverPhoneNumber||'',
-    pickupDate:$('#pickupDateInput')?.value||'',
-    containerNumber:primaryDriver.containerNumber||'',
-    sealNumber:primaryDriver.sealNumber||'',
-    confirmedByLogistics:true,
-    confirmedByManufacturing:false,
-    confirmedBy:'',
-    confirmedAt:''
+    drivers,driverName:primaryDriver.driverName,
+    licensePlateNumber:primaryDriver.licensePlateNumber,
+    driverPhoneNumber:primaryDriver.driverPhoneNumber,
+    pickupDate,containerNumber:primaryDriver.containerNumber,
+    sealNumber:primaryDriver.sealNumber,
+    confirmedByLogistics:true,confirmedByManufacturing:false,
+    confirmedBy:'',confirmedAt:''
   };
-  const groupKey=task.groupId||task.id;
-  const previousStage=taskCargoStatus(task);
-  salesProjectTasks.forEach(t=>{
-    if((t.groupId||t.id)!==groupKey)return;
-    t.pickupUpdate={...update};
-    t.cargoStatus='Ready for Pickup';
-    t.cargoUpdatedAt=nowStamp();
-  });
-  const updatedTask=salesProjectTasks.find(t=>(t.groupId||t.id)===groupKey)||task;
-  addCargoUpdate(updatedTask,{type:'pickupUpdated',driverName:update.driverName,licensePlateNumber:update.licensePlateNumber,driverPhoneNumber:update.driverPhoneNumber,pickupDate:update.pickupDate,containerNumber:update.containerNumber,sealNumber:update.sealNumber,drivers:update.drivers,stage:'Ready for Pickup'});
-  if(previousStage!=='Ready for Pickup')addCargoUpdate(updatedTask,{type:'stageChanged',fromStage:taskCargoStageKey(previousStage),toStage:'readyPickup',stage:'Ready for Pickup'});
-  syncProjectPickupCalendar(updatedTask,update);
-  clearTaskRoomDraft(groupKey,'pickup');
-  save();
-  showMsg($('#logisticsWorkMsg'),tr('pickupWorkUpdated'));
-  renderAdmin('taskRoom');
+  try{
+    const previousStage=taskCargoStatus(task);
+    salesProjectTasks.forEach(t=>{
+      if(taskGroupKey(t)!==groupKey)return;
+      t.pickupUpdate={...update,drivers:drivers.map(driver=>({...driver}))};
+      t.cargoStatus='Ready for Pickup';
+      t.cargoUpdatedAt=nowStamp();
+    });
+    const updatedTask=salesProjectTasks.find(t=>taskGroupKey(t)===groupKey)||task;
+    addCargoUpdate(updatedTask,{type:'pickupUpdated',driverName:update.driverName,
+      licensePlateNumber:update.licensePlateNumber,driverPhoneNumber:update.driverPhoneNumber,
+      pickupDate:update.pickupDate,containerNumber:update.containerNumber,
+      sealNumber:update.sealNumber,drivers:update.drivers,stage:'Ready for Pickup'});
+    if(previousStage!=='Ready for Pickup')addCargoUpdate(updatedTask,
+      {type:'stageChanged',fromStage:taskCargoStageKey(previousStage),
+        toStage:'readyPickup',stage:'Ready for Pickup'});
+    syncProjectPickupCalendar(updatedTask,update);
+    const result=save();
+    // Check the *persisted* records, not only the in-memory objects. A quota
+    // failure or safety rollback must never masquerade as a successful handover.
+    const persisted=JSON.parse(localStorage.getItem('clSalesProjectTasks')||'[]');
+    const matched=persisted.filter(row=>taskGroupKey(row)===groupKey);
+    const verified=result?.ok!==false&&matched.length>0&&matched.every(row=>
+      row.cargoStatus==='Ready for Pickup'&&
+      row.pickupUpdate?.confirmedByLogistics===true&&
+      row.pickupUpdate?.pickupDate===pickupDate&&
+      Array.isArray(row.pickupUpdate?.drivers)&&
+      row.pickupUpdate.drivers.length===drivers.length);
+    if(!verified)throw new Error('Pickup save did not persist in all project records');
+    clearTaskRoomDraft(groupKey,'pickup');
+    // Explicitly render the next (waiting-for-Manufacturing) screen. Do not
+    // rely on a side effect of the live-sync refresh to move the UI forward.
+    renderAdmin('taskRoom',{preserveScroll:true,animate:false});
+    showSuccessToast(L==='zh'?'提货资料已保存，等待生产部确认提货。':
+      'Pickup saved. Awaiting Manufacturing pickup confirmation.');
+    return true;
+  }catch(error){
+    console.error('CargoLink pickup confirmation failed:',error);
+    // The V7 save guard restores incomplete browser writes. Reload that safe
+    // persisted state in memory so an unsaved stage is never shown as complete.
+    try{applyAppState(readPersistedState());}catch(recoveryError){
+      console.error('Could not reload saved CargoLink pickup state:',recoveryError);
+    }
+    renderAdmin('taskRoom',{preserveScroll:true,animate:false});
+    showRequirementToast(L==='zh'?'提货更新未能保存，原有资料已保留。请重试。':
+      'Pickup update could not be saved. Existing data was kept; please retry.');
+    return false;
+  }finally{
+    window.__clPickupSubmitting=false;
+    if(submitButton?.isConnected){submitButton.disabled=false;submitButton.removeAttribute('aria-busy');}
+  }
 }
 function confirmPickupByManufacturing(taskId){
   const task=salesProjectTasks.find(t=>t.id===taskId);
@@ -6958,7 +7023,7 @@ function bindTaskWorkspaceForms(){
   if(logisticsPickupForm){
     const syncPickupDraft=()=>syncPickupDraftFromForm(task);
     $$('.pickupDriverName,.pickupLicensePlate,.pickupDriverPhone,.pickupContainerNumber,.pickupSealNumber').forEach(input=>{input.oninput=syncPickupDraft;});
-    ['#pickupDateInput'].forEach(sel=>{$(sel)&&($(sel).oninput=syncPickupDraft)});
+    ['#pickupDateInput'].forEach(sel=>{const input=$(sel);if(input){input.oninput=syncPickupDraft;input.onchange=syncPickupDraft;}});
     logisticsPickupForm.onsubmit=e=>{
       e.preventDefault();
       updatePickupWork(task.id);
@@ -17346,7 +17411,7 @@ html.adminTrueTasksMode #adminDirectTasksBtn{display:inline-flex!important}
     updatePickupWork=function(taskId){
       const task=(salesProjectTasks||[]).find(row=>row.id===taskId),correcting=task&&correctionStage(task)==='Ready for Pickup';
       const result=base.apply(this,arguments);
-      if(correcting){clearCorrectionFlag(taskId,'Ready for Pickup');}
+      if(correcting&&result===true){clearCorrectionFlag(taskId,'Ready for Pickup');}
       return result;
     };
   }
