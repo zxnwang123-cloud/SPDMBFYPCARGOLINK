@@ -7422,19 +7422,18 @@ if(loginFormEl)loginFormEl.onsubmit=async e=>{
 });
 
 function ensureData(){
+  // CRITICAL DATA SAFETY: a missing migration marker is NOT permission to clear
+  // existing accounts, jobs, messages or workspaces. Preserve all loaded records.
   const adminOnlyKey='clAdminOnlyModeV1';
-  if(localStorage.getItem(adminOnlyKey)!=='1'){
-    users=[];reqs=[];manufacturingTasks=[];procurementTasks=[];logisticsTasks=[];salesProjectTasks=[];
-    taskWorkspaces={};directChats={};directChatReadState={};groupChats={};groupChatReadState={};
-    clearedDueSoonNotifications=[];clearedConfirmedManufacturingNotifications=[];clearedAssignedManufacturingNotifications=[];clearedPickupReadyNotifications=[];recentActivityLog=[];
-    logisticsMilestoneNotifications=[];clearedLogisticsMilestoneNotifications=[];
-    localStorage.setItem(adminOnlyKey,'1');
-  }
+  try{if(localStorage.getItem(adminOnlyKey)!=='1')localStorage.setItem(adminOnlyKey,'1');}
+  catch(error){console.warn('CargoLink migration marker could not be saved:',error);}
   calItems=normalizeLiveArray(calItems);
   salesProjectTasks=normalizeLiveArray(salesProjectTasks);
-  [...new Set(salesProjectTasks.map(task=>task.groupId||task.id).filter(Boolean))].forEach(groupKey=>getTaskWorkspace(groupKey));
+  [...new Set(salesProjectTasks.map(task=>task.groupId||task.id).filter(Boolean))]
+    .forEach(groupKey=>getTaskWorkspace(groupKey));
   rebuildRecentActivityLog();
-  save();
+  // Do not overwrite browser storage on page load. Previously a temporary
+  // empty/failed storage read could be persisted as a permanent deletion.
 }
 
 function switchOrgOffice(office){setOrgOffice(office)}
@@ -25713,5 +25712,388 @@ if ('serviceWorker' in navigator && (location.protocol==='https:' || location.ho
 #projectUndoRedoModal.show{z-index:10220!important}
 </style>
 
+<script id="cargoLinkDataSafetyV7">
+/* CargoLink V7 — guard against accidental browser-data loss.
+   Recovery snapshots and document assets live in IndexedDB; exported JSON backups
+   are necessary for protection against complete site-data deletion/eviction. */
+(function(){
+  'use strict';
+  if(window.__cargoLinkDataSafetyV7)return;
+  window.__cargoLinkDataSafetyV7=true;
+
+  const DB_NAME='CargoLinkDataRecoveryV1',STORE='snapshots',MAX_SNAPSHOTS=6;
+  const CORE_KEYS=['clUsers','clReqs','cargoJobs','clCalendarItems',
+    'clManufacturingTasks','clProcurementTasks','clLogisticsTasks',
+    'clSalesProjectTasks','clTaskWorkspaces','clDirectChats','clGroupChats',
+    'clMaterialRequests','clInventoryItems','clInventoryMovements',
+    'clProductionMaterialPlans','clRecentActivityLog'];
+  let dbPromise=null,ready=false,restoring=false,refreshTimer=0,backupTimer=0,
+      lastKnown=null,lastBackedUp='',lastBackupTime=0,inSave=false,protecting=false;
+  const lang=(en,zh)=>typeof L!=='undefined'&&L==='zh'?zh:en;
+
+  function isCargoKey(key){return key==='cargoJobs'||key==='clJobs'||key.startsWith('cl');}
+  function readStorage(){
+    const result={};
+    try{for(let i=0;i<localStorage.length;i++){
+      const key=localStorage.key(i);
+      if(key&&isCargoKey(key)&&key!=='clAuthLogoutSignalV1')result[key]=localStorage.getItem(key);
+    }}catch(error){console.warn('CargoLink backup read failed',error);}
+    return result;
+  }
+  function parseCount(raw){
+    if(raw==null)return {count:0,missing:true,invalid:false};
+    try{
+      const obj=JSON.parse(raw);
+      return {count:Array.isArray(obj)?obj.length:(obj&&typeof obj==='object'?Object.keys(obj).length:0),missing:false,invalid:false};
+    }catch(_){return {count:0,missing:false,invalid:true};}
+  }
+  function metrics(store){return Object.fromEntries(CORE_KEYS.map(key=>[key,parseCount(store?.[key])]));}
+  function recordCount(store){
+    const counts=metrics(store);
+    return CORE_KEYS.reduce((n,key)=>n+counts[key].count,0);
+  }
+  function groupCount(raw){
+    try{
+      const entries=JSON.parse(raw||'[]');
+      if(!Array.isArray(entries))return 0;
+      return new Set(entries.map(item=>String(item?.groupId||item?.id||'')).filter(Boolean)).size;
+    }catch(_){return 0;}
+  }
+  function catastrophicLoss(before,after){
+    if(!before||!after)return false;
+    const old=metrics(before),now=metrics(after);
+    // Missing or corrupted authoritative keys must never erase loaded records.
+    for(const key of ['clUsers','clSalesProjectTasks','clTaskWorkspaces','clDirectChats']){
+      if(old[key].count>0&&(now[key].missing||now[key].invalid))return true;
+    }
+    // A large unexplained loss of independent functional areas is not normal.
+    // Related project tables may legitimately disappear together when someone
+    // deletes one project, so do NOT count these as separate areas.
+    const areas=[
+      ['clUsers','clReqs'],
+      ['clSalesProjectTasks','clManufacturingTasks','clProcurementTasks',
+       'clLogisticsTasks','clTaskWorkspaces','clCalendarItems','clMaterialRequests'],
+      ['clDirectChats','clGroupChats'],
+      ['clInventoryItems','clInventoryMovements']
+    ];
+    const emptyAreas=areas.filter(keys=>
+      keys.some(key=>old[key].count>0)&&keys.every(key=>now[key].count===0)).length;
+    const priorTotal=recordCount(before),newTotal=recordCount(after);
+    if(emptyAreas>=2&&newTotal<priorTotal*.5)return true;
+    // Safeguard the loss of an entire portfolio, not the authorised deletion of
+    // the last remaining project (which can have multiple department task rows).
+    if(groupCount(before.clSalesProjectTasks)>=3&&
+       groupCount(after.clSalesProjectTasks)===0)return true;
+    return false;
+  }
+  function db(){
+    if(dbPromise)return dbPromise;
+    dbPromise=new Promise((resolve,reject)=>{
+      try{
+        const req=indexedDB.open(DB_NAME,1);
+        req.onupgradeneeded=()=>{
+          const target=req.result;
+          if(!target.objectStoreNames.contains(STORE))target.createObjectStore(STORE,{keyPath:'id',autoIncrement:true});
+        };
+        req.onsuccess=()=>resolve(req.result);
+        req.onerror=()=>reject(req.error||new Error('Recovery database unavailable'));
+      }catch(error){reject(error);}
+    });
+    return dbPromise;
+  }
+  async function listSnapshots(){
+    const database=await db();
+    return await new Promise((resolve,reject)=>{
+      const tx=database.transaction(STORE,'readonly');
+      const request=tx.objectStore(STORE).getAll();
+      request.onsuccess=()=>resolve((request.result||[]).sort((a,b)=>b.id-a.id));
+      request.onerror=()=>reject(request.error);
+    });
+  }
+  async function makeSnapshot(force=false){
+    if(!ready||restoring)return false;
+    const store=readStorage();
+    if(!recordCount(store))return false;
+    const encoded=JSON.stringify(store);
+    if(!force&&encoded===lastBackedUp)return false;
+    const timestamp=Date.now();
+    const database=await db();
+    await new Promise((resolve,reject)=>{
+      const tx=database.transaction(STORE,'readwrite');
+      tx.objectStore(STORE).add({createdAt:timestamp,storage:store});
+      tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+    });
+    lastBackedUp=encoded;lastBackupTime=timestamp;
+    const snapshots=await listSnapshots();
+    if(snapshots.length>MAX_SNAPSHOTS){
+      await new Promise((resolve,reject)=>{
+        const tx=database.transaction(STORE,'readwrite'),target=tx.objectStore(STORE);
+        snapshots.slice(MAX_SNAPSHOTS).forEach(item=>target.delete(item.id));
+        tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);
+      });
+    }
+    updateLastBackupLabel();
+    return true;
+  }
+  function queueSnapshot(delay=1600){
+    if(!ready||restoring)return;
+    clearTimeout(backupTimer);
+    backupTimer=setTimeout(()=>{
+      makeSnapshot().catch(err=>console.warn('CargoLink recovery snapshot could not be saved:',err));
+    },delay);
+  }
+  function showSafetyError(message){
+    console.error('CargoLink DATA SAFETY:',message);
+    try{if(typeof showRequirementToast==='function')showRequirementToast(message);
+    else window.alert(message);}catch(_){console.warn(message);}
+  }
+  function restoreKeyValues(values,removeExtras=false){
+    if(!values||typeof values!=='object'||Array.isArray(values))throw new Error('Invalid backup data');
+    if(removeExtras){
+      Object.keys(readStorage()).filter(key=>!Object.prototype.hasOwnProperty.call(values,key)).forEach(key=>{
+        if(key!=='clLang'&&key!=='clAdminOnlyModeV1')localStorage.removeItem(key);
+      });
+    }
+    for(const [key,value] of Object.entries(values)){
+      if(isCargoKey(key)&&typeof value==='string'&&key!=='clAuthLogoutSignalV1')localStorage.setItem(key,value);
+    }
+  }
+  function guardedRollback(before){
+    restoring=true;
+    try{restoreKeyValues(before,true);lastKnown=before;
+      try{liveSyncSnapshot=JSON.stringify(readPersistedState());}catch(_){}}
+    catch(error){console.error('CargoLink rollback could not restore every key:',error);}
+    finally{restoring=false;}
+  }
+  // Some legacy persistence functions save twenty-plus keys one by one. If one
+  // write fails (quota, interrupted transaction), restore the pre-save values
+  // instead of leaving a silently half-saved application state.
+  if(typeof saveLocalState==='function'){
+    const originalSave=saveLocalState;
+    saveLocalState=function(){
+      if(restoring||inSave)return originalSave.apply(this,arguments);
+      inSave=true;
+      const before=readStorage();
+      try{
+        const result=originalSave.apply(this,arguments);
+        if(result?.ok===false){guardedRollback(before);return result;}
+        const after=readStorage();
+        if(catastrophicLoss(before,after)||
+          (ready&&catastrophicLoss(lastKnown,after))){
+          guardedRollback(before);
+          showSafetyError(lang('An unexpected bulk deletion was blocked. Reload CargoLink to restore the saved data.',
+            '已阻止异常批量删除。请重新加载 CargoLink 以恢复已保存的数据。'));
+          return {ok:false,error:new Error('CargoLink protected stored data from an unexpected reset')};
+        }
+        lastKnown=after;
+        queueSnapshot();
+        return result;
+      }catch(error){
+        guardedRollback(before);
+        showSafetyError(lang('CargoLink could not save safely. Your previous data has been preserved.',
+          'CargoLink 未能安全保存，已保留之前的数据。'));
+        return {ok:false,error};
+      }finally{inSave=false;}
+    };
+  }
+  // Prevent a transient blank/corrupt localStorage read from synchronising an
+  // empty dataset into a fully populated open tab.
+  if(typeof handleLiveSync==='function'){
+    const originalSync=handleLiveSync;
+    handleLiveSync=function(){
+      if(ready&&!restoring){
+        const current=readStorage();
+        if(catastrophicLoss(lastKnown,current)){
+          if(!protecting){
+            protecting=true;
+            try{restoreKeyValues(lastKnown,true);
+              showSafetyError(lang('Missing system data was recovered from the current session.','已从当前会话中恢复缺失的系统数据。'));
+            }catch(error){console.warn('CargoLink live-sync recovery failed',error);}
+            finally{protecting=false;}
+          }
+          return;
+        }
+        lastKnown=current;
+        queueSnapshot(2300);
+      }
+      return originalSync.apply(this,arguments);
+    };
+  }
+
+  async function restoreSnapshot(record){
+    if(!record?.storage)throw new Error('No usable recovery snapshot');
+    restoring=true;
+    try{restoreKeyValues(record.storage,true);lastKnown=readStorage();}
+    finally{restoring=false;}
+  }
+  async function initialCheck(){
+    try{
+      const snaps=await listSnapshots();
+      const stored=readStorage();
+      if(snaps.length&&catastrophicLoss(snaps[0].storage,stored)){
+        await restoreSnapshot(snaps[0]);
+        window.alert(lang('CargoLink recovered missing browser records from an automatic recovery snapshot. The page will reload.',
+          'CargoLink 已从自动恢复快照找回丢失的数据。页面将重新加载。'));
+        location.reload();
+        return;
+      }
+    }catch(error){console.warn('CargoLink automatic recovery not available:',error);}
+    lastKnown=readStorage();
+    ready=true;
+    queueSnapshot(250);
+  }
+  function transaction(dbName,version,storeName,mode,callback){
+    return new Promise((resolve,reject)=>{
+      const req=indexedDB.open(dbName,version);
+      req.onupgradeneeded=()=>{
+        if(!req.result.objectStoreNames.contains(storeName))req.result.createObjectStore(storeName,{keyPath:'id'});
+      };
+      req.onerror=()=>reject(req.error||new Error('IndexedDB cannot open'));
+      req.onsuccess=()=>{
+        const db=req.result;
+        if(!db.objectStoreNames.contains(storeName)){db.close();resolve([]);return;}
+        const tx=db.transaction(storeName,mode),store=tx.objectStore(storeName);
+        let output;
+        try{output=callback(store);}catch(error){db.close();reject(error);return;}
+        tx.oncomplete=()=>{db.close();resolve(output?.result||[]);};
+        tx.onerror=()=>{db.close();reject(tx.error);};
+        tx.onabort=()=>{db.close();reject(tx.error);};
+      };
+    });
+  }
+  async function readAssets(){
+    return transaction('CargoLinkAssets',1,'files','readonly',store=>store.getAll());
+  }
+  async function writeAssets(rows){
+    if(!Array.isArray(rows)||!rows.length)return;
+    return transaction('CargoLinkAssets',1,'files','readwrite',store=>{
+      rows.forEach(item=>{if(item&&typeof item.id==='string'&&typeof item.dataUrl==='string')store.put(item);});
+    });
+  }
+  async function exportBackup(){
+    const button=document.getElementById('clSafetyExport');
+    if(button){button.disabled=true;button.textContent=lang('Preparing backup…','正在准备备份…');}
+    try{
+      // Capture the main storage and its attached documents. The recovery DB
+      // snapshots do not include attachment blobs; the export does.
+      const storage=readStorage();
+      let assets=[],filesIncluded=true;
+      try{assets=await readAssets();}catch(error){filesIncluded=false;console.warn('Attachment export failed:',error);}
+      const bundle={type:'CargoLinkBrowserBackup',version:1,
+        exportedAt:new Date().toISOString(),storage,assets,filesIncluded};
+      const blob=new Blob([JSON.stringify(bundle)],{type:'application/json'});
+      const url=URL.createObjectURL(blob);
+      const date=new Date().toISOString().slice(0,19).replaceAll(':','-').replace('T','_');
+      const link=document.createElement('a');
+      link.href=url;link.download=`CargoLink_Backup_${date}.json`;
+      document.body.appendChild(link);link.click();link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),30000);
+      await makeSnapshot(true);
+      if(!filesIncluded)window.alert(lang('Backup downloaded, but some stored document attachments could not be included.',
+        '备份已下载，但部分储存的附件无法包含在内。'));
+    }catch(error){
+      console.error('CargoLink backup download failed:',error);
+      window.alert(lang('Could not export the backup. Check browser download permissions and available space.',
+        '无法导出备份。请检查浏览器下载权限及储存空间。'));
+    }finally{if(button){button.disabled=false;button.textContent=lang('Download Backup','下载备份');}}
+  }
+  async function importBackup(file){
+    if(!file)return;
+    try{
+      const bundle=JSON.parse(await file.text());
+      if(bundle.type!=='CargoLinkBrowserBackup'||bundle.version!==1||
+        !bundle.storage||typeof bundle.storage!=='object'||Array.isArray(bundle.storage)||
+        !Object.keys(bundle.storage).some(k=>CORE_KEYS.includes(k)))throw new Error('Invalid CargoLink backup file');
+      if(!confirm(lang('Restore this backup? Current data in this browser will be replaced. Download your current backup first.',
+        '确定恢复此备份吗？当前浏览器中的数据将被替换。请先下载当前备份。')))return;
+      await makeSnapshot(true);
+      const previous=readStorage();
+      restoring=true;
+      try{
+        restoreKeyValues(bundle.storage,true);
+        await writeAssets(bundle.assets||[]);
+        lastKnown=readStorage();
+      }catch(error){
+        guardedRollback(previous);
+        throw error;
+      }finally{restoring=false;}
+      window.alert(lang('CargoLink data restored successfully. The page will reload.',
+        'CargoLink 数据已成功恢复，页面将重新加载。'));
+      location.reload();
+    }catch(error){
+      console.error('CargoLink backup restore failed:',error);
+      window.alert(lang('The backup could not be restored. The original data has been kept where possible.',
+        '无法恢复备份。系统已尽可能保留原有数据。'));
+    }
+  }
+
+  function updateLastBackupLabel(){
+    const label=document.getElementById('clSafetyLastBackup');
+    if(label)label.textContent=lastBackupTime?
+      lang('Latest automatic recovery snapshot: ','最近自动恢复快照：')+new Date(lastBackupTime).toLocaleString():
+      lang('A recovery snapshot is created automatically after changes.','每次数据更改后将自动建立恢复快照。');
+  }
+  function buildUI(){
+    if(document.getElementById('clDataSafetyBtn'))return;
+    const actions=document.querySelector('#systemPage .adminActions');
+    if(!actions)return;
+    const btn=document.createElement('button');
+    btn.type='button';btn.id='clDataSafetyBtn';btn.className='btn mini alt';
+    btn.textContent=lang('Data Backup','数据备份');
+    actions.insertBefore(btn,actions.firstChild);
+    const modal=document.createElement('div');
+    modal.id='clDataSafetyModal';modal.className='modal';
+    modal.innerHTML=`<div class="modalCard" style="width:min(560px,96vw)">
+      <div class="modalTop"><div><h2 id="clSafetyTitle">Data Backup & Recovery</h2>
+      <p class="muted" id="clSafetySub">Keep an external copy of your CargoLink data.</p></div>
+      <button class="close" type="button" id="clSafetyClose" aria-label="Close">×</button></div>
+      <p class="muted" id="clSafetyLastBackup" style="margin:10px 0 14px"></p>
+      <button type="button" class="btn" id="clSafetyExport" style="margin-bottom:12px">Download Backup</button>
+      <button type="button" class="btn alt" id="clSafetyImport" style="margin-bottom:12px">Restore From Backup File</button>
+      <input type="file" id="clSafetyFile" accept=".json,application/json" class="hide" aria-label="Choose CargoLink backup file">
+      <p class="muted" id="clSafetyWarning" style="font-size:12px;margin-top:10px">Backups contain account details and messages. Keep the downloaded file private. Browser data can still be removed by browser cleanup or storage eviction.</p>
+    </div>`;
+    document.body.appendChild(modal);
+    const close=()=>modal.classList.remove('show');
+    btn.addEventListener('click',()=>{if(btn.style.display==='none')return;updateLastBackupLabel();modal.classList.add('show');});
+    modal.querySelector('#clSafetyClose').addEventListener('click',close);
+    modal.addEventListener('click',e=>{if(e.target===modal)close();});
+    modal.querySelector('#clSafetyExport').addEventListener('click',exportBackup);
+    const chooser=modal.querySelector('#clSafetyFile');
+    modal.querySelector('#clSafetyImport').addEventListener('click',()=>chooser.click());
+    chooser.addEventListener('change',()=>{const file=chooser.files?.[0];chooser.value='';importBackup(file);});
+    function refreshLabels(){
+      btn.textContent=lang('Data Backup','数据备份');
+      modal.querySelector('#clSafetyTitle').textContent=lang('Data Backup & Recovery','数据备份与恢复');
+      modal.querySelector('#clSafetySub').textContent=lang('Keep an external copy of your CargoLink data.','请保存 CargoLink 数据的外部副本。');
+      modal.querySelector('#clSafetyExport').textContent=lang('Download Backup','下载备份');
+      modal.querySelector('#clSafetyImport').textContent=lang('Restore From Backup File','从备份文件恢复');
+      modal.querySelector('#clSafetyWarning').textContent=lang(
+        'Backups contain account details and messages. Keep the downloaded file private. Browser cleanup or storage eviction can still remove local data.',
+        '备份包含账号资料及消息，请妥善保管。浏览器清理或储存空间回收仍可能删除本地数据。');
+      updateLastBackupLabel();
+      btn.style.display=(typeof me!=='undefined'&&me&&(me.role==='Admin'||me.dept==='Admin'))?'':'none';
+    }
+    refreshLabels();
+    setInterval(refreshLabels,2000);
+  }
+  buildUI();
+  initialCheck();
+  // Also capture message-only changes and data written by older direct handlers.
+  setInterval(()=>{
+    if(!ready||restoring)return;
+    const current=readStorage();
+    if(catastrophicLoss(lastKnown,current)){
+      try{restoreKeyValues(lastKnown,true);showSafetyError(lang('Unexpected browser-data loss was blocked.',
+        '已阻止异常的浏览器数据丢失。'));}catch(error){console.warn(error);}
+      return;
+    }
+    if(JSON.stringify(current)!==JSON.stringify(lastKnown)){
+      lastKnown=current;queueSnapshot(1700);
+    }
+  },6000);
+})();
+
+</script>
 </body>
 </html>
