@@ -20702,7 +20702,7 @@ html.salesUnifiedTaskCentreMode .salesTaskSelectBar{display:none!important}
     const note=document.getElementById('projectUndoRedoReason')?.value||'';
     const execute=()=>{
       historyBusy=true;
-      try{restoreProject(record.before,record.beforeInventory);addAudit(key,'projectUndo',record,note);const saveResult=baseSave();if(saveResult?.ok===false)throw saveResult.error||new Error('Save failed');h.redo.push({...record,after,afterInventory});persistProjectHistory(key,all,h);renderAdmin('taskRoom',{preserveScroll:false,animate:false});setTimeout(openProjectUndoRedoModal,0);if(typeof showSuccessToast==='function')showSuccessToast(tr('projectUndoSaved'));}
+      try{restoreProject(record.before,record.beforeInventory);addAudit(key,'projectUndo',record,note);const saveResult=baseSave();if(saveResult?.ok===false)throw saveResult.error||new Error('Save failed');h.redo.push({...record,after,afterInventory});persistProjectHistory(key,all,h);closeModal();renderAdmin('taskRoom',{preserveScroll:false,animate:false});if(typeof showSuccessToast==='function')showSuccessToast(tr('projectUndoSaved'));}
       catch(error){console.error(error);h.undo.push(record);persistProjectHistory(key,all,h);if(typeof showRequirementToast==='function')showRequirementToast(L==='zh'?'撤销失败，请重试。':'Undo failed. Please try again.');}
       finally{historyBusy=false;}
     };
@@ -20715,7 +20715,7 @@ html.salesUnifiedTaskCentreMode .salesTaskSelectBar{display:none!important}
     const note=document.getElementById('projectUndoRedoReason')?.value||'';
     const execute=()=>{
       historyBusy=true;
-      try{restoreProject(record.after,record.afterInventory);addAudit(key,'projectRedo',record,note);const saveResult=baseSave();if(saveResult?.ok===false)throw saveResult.error||new Error('Save failed');h.undo.push({...record,before:currentBefore,beforeInventory:currentInventory});persistProjectHistory(key,all,h);renderAdmin('taskRoom',{preserveScroll:false,animate:false});setTimeout(openProjectUndoRedoModal,0);if(typeof showSuccessToast==='function')showSuccessToast(tr('projectRedoSaved'));}
+      try{restoreProject(record.after,record.afterInventory);addAudit(key,'projectRedo',record,note);const saveResult=baseSave();if(saveResult?.ok===false)throw saveResult.error||new Error('Save failed');h.undo.push({...record,before:currentBefore,beforeInventory:currentInventory});persistProjectHistory(key,all,h);closeModal();renderAdmin('taskRoom',{preserveScroll:false,animate:false});if(typeof showSuccessToast==='function')showSuccessToast(tr('projectRedoSaved'));}
       catch(error){console.error(error);h.redo.push(record);persistProjectHistory(key,all,h);if(typeof showRequirementToast==='function')showRequirementToast(L==='zh'?'重做失败，请重试。':'Redo failed. Please try again.');}
       finally{historyBusy=false;}
     };
