@@ -20706,6 +20706,9 @@ html.salesUnifiedTaskCentreMode .salesTaskSelectBar{display:none!important}
       catch(error){console.error(error);h.undo.push(record);persistProjectHistory(key,all,h);if(typeof showRequirementToast==='function')showRequirementToast(L==='zh'?'撤销失败，请重试。':'Undo failed. Please try again.');}
       finally{historyBusy=false;}
     };
+    // Close the selection panel BEFORE opening the confirmation dialog, so the
+    // GM can confirm immediately instead of having to dismiss a covering window.
+    closeModal();
     if(typeof openConfirm==='function')openConfirm(`${tr('projectUndoConfirm')}\n${actionText(record)}`,execute);else if(confirm(`${tr('projectUndoConfirm')}\n${actionText(record)}`))execute();else{h.undo.push(record);persistProjectHistory(key,all,h);}
   }
   function doRedo(){
@@ -20719,6 +20722,8 @@ html.salesUnifiedTaskCentreMode .salesTaskSelectBar{display:none!important}
       catch(error){console.error(error);h.redo.push(record);persistProjectHistory(key,all,h);if(typeof showRequirementToast==='function')showRequirementToast(L==='zh'?'重做失败，请重试。':'Redo failed. Please try again.');}
       finally{historyBusy=false;}
     };
+    // Mirror Undo: the confirmation must never be hidden behind this panel.
+    closeModal();
     if(typeof openConfirm==='function')openConfirm(`${tr('projectRedoConfirm')}\n${actionText(record)}`,execute);else if(confirm(`${tr('projectRedoConfirm')}\n${actionText(record)}`))execute();else{h.redo.push(record);persistProjectHistory(key,all,h);}
   }
 
@@ -25700,6 +25705,13 @@ if ('serviceWorker' in navigator && (location.protocol==='https:' || location.ho
   window.CargoLinkV4ChatMenuAudit={positionVisibleChatMenu};
 })();
 </script>
+
+
+<!-- CargoLink V6: keep confirmations above the Undo / Redo panel and close the panel on selection. -->
+<style id="cargoLinkV6GmUndoModalLayerFix">
+#confirmModal.show{z-index:13000!important}
+#projectUndoRedoModal.show{z-index:10220!important}
+</style>
 
 </body>
 </html>
