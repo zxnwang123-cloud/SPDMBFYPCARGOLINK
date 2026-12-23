@@ -9408,6 +9408,7 @@ let taskMessageEditGroup='';
         const open=menu.classList.contains('open');
         closeTaskMessageMenus();
         menu.classList.toggle('open',!open);
+        if(!open)window.CargoLinkV4ChatMenuAudit?.positionVisibleChatMenu(menuButton);
       });
       menu.addEventListener('click',event=>event.stopPropagation());
       menu.querySelector('[data-task-action="pin"]')?.addEventListener('click',()=>{toggleTaskMessagePin(message.id);closeTaskMessageMenus();});
@@ -10095,7 +10096,7 @@ let taskMessageEditGroup='';
     if(!menu)return;
     const open=menu.classList.contains('open');
     closeGroupMessageMenus();
-    if(!open){menu.classList.add('open');button?.setAttribute('aria-expanded','true');}
+    if(!open){menu.classList.add('open');button?.setAttribute('aria-expanded','true');window.CargoLinkV4ChatMenuAudit?.positionVisibleChatMenu(button);}
   };
   window.toggleGroupMessagePin=function(id){
     const group=activeMessageGroup();
@@ -10565,7 +10566,7 @@ let taskMessageEditGroup='';
       event.stopPropagation();
       const open=menu.classList.contains('open');
       closeDirectReplyMenus();
-      if(!open){menu.classList.add('open');button.setAttribute('aria-expanded','true');}
+      if(!open){menu.classList.add('open');button.setAttribute('aria-expanded','true');window.CargoLinkV4ChatMenuAudit?.positionVisibleChatMenu(button);}
     });
     menu.addEventListener('click',event=>event.stopPropagation());
     menu.querySelector('button')?.addEventListener('click',()=>{closeDirectReplyMenus();startGlobalReply(messageId);});
@@ -10588,7 +10589,7 @@ let taskMessageEditGroup='';
         const open=menu.classList.contains('open');
         if(typeof closeGroupMessageMenus==='function')closeGroupMessageMenus();
         else $$('.groupMessageActionMenu.open').forEach(node=>node.classList.remove('open'));
-        if(!open){menu.classList.add('open');button.setAttribute('aria-expanded','true');}
+        if(!open){menu.classList.add('open');button.setAttribute('aria-expanded','true');window.CargoLinkV4ChatMenuAudit?.positionVisibleChatMenu(button);}
       });
       menu=document.createElement('div');
       menu.className='groupMessageActionMenu';
@@ -25504,5 +25505,201 @@ if ('serviceWorker' in navigator && (location.protocol==='https:' || location.ho
 })();
 
 </script>
+
+
+<!-- CargoLink V4: keep the first message's action menu visible, and allow private-chat editing. -->
+<style id="cargoLinkV4ChatMessageMenuFix">
+/* The earlier universal "open upwards" rule clipped the first message's menu.
+   Open below instead whenever there isn't room above in the chat scroll area. */
+#globalChatMessages .chatMessageRow.clChatMenuOpenRow,
+#chatMessagesBox .chatMessageRow.clChatMenuOpenRow{
+  position:relative;
+  z-index:2000;
+}
+#globalChatMessages .chatMessageRow.clChatMenuOpenRow .chatMessageBubble,
+#chatMessagesBox .chatMessageRow.clChatMenuOpenRow .chatMessageBubble{
+  z-index:2001!important;
+}
+.chatMessageBubble[data-cl-chat-menu-placement="below"] > .directReplyMenu,
+.chatMessageBubble[data-cl-chat-menu-placement="below"] > .groupMessageActionMenu,
+.chatMessageBubble[data-cl-chat-menu-placement="below"] > .taskMessageMenu{
+  top:calc(100% + 7px)!important;
+  bottom:auto!important;
+  transform-origin:top right;
+}
+.chatMessageBubble[data-cl-chat-menu-placement="above"] > .directReplyMenu,
+.chatMessageBubble[data-cl-chat-menu-placement="above"] > .groupMessageActionMenu,
+.chatMessageBubble[data-cl-chat-menu-placement="above"] > .taskMessageMenu{
+  top:auto!important;
+  bottom:calc(100% + 7px)!important;
+}
+.directChatEditStrip{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 11px;border-radius:12px;background:rgba(125,211,252,.10);border:1px solid rgba(125,211,252,.18);font-size:12px;color:var(--s)}
+.directChatEditStrip b{color:var(--t)}
+.directChatEditStrip span{min-width:0;overflow-wrap:anywhere}
+.directChatCancelEdit{width:auto!important;min-width:84px!important;height:38px!important;margin:0!important}
+@media(max-width:560px){.directChatEditStrip{flex-wrap:wrap}.directChatCancelEdit{width:100%!important}}
+</style>
+<script id="cargoLinkV4ChatMessageMenuFixScript">
+(function(){
+  if(window.__cargoLinkV4ChatMessageFixInstalled)return;
+  window.__cargoLinkV4ChatMessageFixInstalled=true;
+  const menuMap={
+    directReplyMoreBtn:'.directReplyMenu',
+    groupMessageMoreBtn:'.groupMessageActionMenu',
+    taskMessageMenuButton:'.taskMessageMenu'
+  };
+  function positionVisibleChatMenu(button){
+    if(!button?.isConnected)return;
+    const bubble=button.closest('.chatMessageBubble');
+    const scroller=button.closest('#globalChatMessages,#chatMessagesBox');
+    if(!bubble||!scroller)return;
+    const key=Object.keys(menuMap).find(name=>button.classList.contains(name));
+    const menu=bubble.querySelector(menuMap[key]||'.nonexistent');
+    if(!menu?.classList.contains('open'))return;
+    document.querySelectorAll('.chatMessageRow.clChatMenuOpenRow').forEach(row=>row.classList.remove('clChatMenuOpenRow'));
+    const viewport=scroller.getBoundingClientRect();
+    const anchor=bubble.getBoundingClientRect();
+    const menuHeight=menu.getBoundingClientRect().height||menu.scrollHeight||80;
+    const above=Math.max(0,anchor.top-viewport.top);
+    const below=Math.max(0,viewport.bottom-anchor.bottom);
+    // Choose the side that can show the whole menu, preferring above if both fit.
+    const placeBelow=above < menuHeight+12 && (below>=menuHeight+12 || below>above);
+    bubble.dataset.clChatMenuPlacement=placeBelow?'below':'above';
+    bubble.closest('.chatMessageRow')?.classList.add('clChatMenuOpenRow');
+  }
+  // Capture is needed because the original three-dot handlers stop propagation.
+  document.addEventListener('click',function(event){
+    const button=event.target.closest('.directReplyMoreBtn,.groupMessageMoreBtn,.taskMessageMenuButton');
+    if(!button)return;
+    requestAnimationFrame(()=>positionVisibleChatMenu(button));
+  },true);
+  document.addEventListener('click',function(event){
+    if(event.target.closest('.directReplyMoreBtn,.groupMessageMoreBtn,.taskMessageMenuButton,.directReplyMenu,.groupMessageActionMenu,.taskMessageMenu'))return;
+    document.querySelectorAll('.chatMessageRow.clChatMenuOpenRow').forEach(row=>row.classList.remove('clChatMenuOpenRow'));
+  },true);
+
+  // Project/group chats already support editing; private chat previously offered
+  // only Reply. Apply the same 3-minute own-message editing rule to private chats.
+  Object.assign(T.en,{
+    directEditMessage:'Edit message',directSaveEdit:'Save Edit',directCancelEdit:'Cancel',
+    directEditingMessage:'Editing message',directEditExpired:'Messages can only be edited within 3 minutes after sending.',
+    directEditOwnOnly:'You can only edit your own messages.'
+  });
+  Object.assign(T.zh,{
+    directEditMessage:'编辑消息',directSaveEdit:'保存修改',directCancelEdit:'取消',
+    directEditingMessage:'正在编辑消息',directEditExpired:'消息发送后只能在 3 分钟内编辑。',
+    directEditOwnOnly:'只能编辑自己发送的消息。'
+  });
+  let editing=null;
+  function activePrivateChat(){
+    const user=String(activeDirectChatUser||'');
+    return me&&user&&!user.startsWith('grp:')&&getUserRecord(user)?user:null;
+  }
+  function privateMessageTime(message){
+    const stored=Number(message?.createdAt||message?.sentAt||0);
+    if(Number.isFinite(stored)&&stored>0)return stored;
+    const match=String(message?.id||'').match(/^DM-(\d{10,})-/);
+    if(match)return Number(match[1]);
+    const fallback=Date.parse(String(message?.time||''));
+    return Number.isFinite(fallback)?fallback:0;
+  }
+  function privateMessageEditable(message){
+    const created=privateMessageTime(message);
+    const age=Date.now()-created;
+    return message?.sender===me?.u && !!message.id && !!created && age>=-5000 && age<=180000;
+  }
+  function stopPrivateEdit(shouldRender=true){
+    editing=null;
+    if(shouldRender&&activePrivateChat())renderGlobalChat();
+  }
+  function beginPrivateEdit(id){
+    const user=activePrivateChat();
+    if(!user)return;
+    const message=getDirectChatThread(user).find(row=>row.id===id);
+    if(!message||message.sender!==me?.u){showRequirementToast(tr('directEditOwnOnly'));return;}
+    if(!privateMessageEditable(message)){showRequirementToast(tr('directEditExpired'));return;}
+    // A message cannot simultaneously be in Edit and Reply mode.
+    if(document.querySelector('#globalChatForm .chatReplyComposer')&&typeof window.cancelGlobalReply==='function')window.cancelGlobalReply();
+    editing={user,id,draft:String(message.text||'')};
+    renderGlobalChat();
+    const input=document.getElementById('globalChatInput');
+    if(input){input.focus({preventScroll:true});input.setSelectionRange(input.value.length,input.value.length);}
+  }
+  function addPrivateEditControls(){
+    const user=activePrivateChat();
+    if(!user){editing=null;return;}
+    const messages=getDirectChatThread(user);
+    const rows=[...document.querySelectorAll('#globalChatMessages .chatMessageRow')];
+    rows.forEach((row,index)=>{
+      const message=messages[index];
+      const menu=row.querySelector('.directReplyMenu');
+      if(!message||!menu||message.sender!==me?.u)return;
+      const editButton=document.createElement('button');
+      editButton.type='button';
+      editButton.className='directChatEditAction';
+      editButton.innerHTML=`<span>✏️</span><span>${escapeHtml(tr('directEditMessage'))}</span>`;
+      editButton.disabled=!privateMessageEditable(message);
+      if(editButton.disabled)editButton.title=tr('directEditExpired');
+      editButton.addEventListener('click',event=>{
+        event.preventDefault();event.stopPropagation();
+        menu.classList.remove('open');
+        beginPrivateEdit(message.id);
+      });
+      menu.appendChild(editButton);
+    });
+    if(editing?.user!==user){editing=null;return;}
+    const message=messages.find(row=>row.id===editing.id);
+    if(!message||!privateMessageEditable(message)){editing=null;return;}
+    const form=document.getElementById('globalChatForm');
+    const input=document.getElementById('globalChatInput');
+    if(!form||!input)return;
+    input.value=editing.draft;
+    input.addEventListener('input',()=>{if(editing?.id===message.id)editing.draft=input.value;});
+    const strip=document.createElement('div');
+    strip.className='directChatEditStrip';
+    strip.innerHTML=`<span><b>${escapeHtml(tr('directEditingMessage'))}</b> · ${escapeHtml(String(message.text||'').slice(0,80))}</span><span>≤ 3 min</span>`;
+    form.insertBefore(strip,form.firstChild);
+    const submit=form.querySelector('button[type="submit"]');
+    if(submit)submit.textContent=tr('directSaveEdit');
+    const cancel=document.createElement('button');
+    cancel.type='button';cancel.className='btn alt directChatCancelEdit';
+    cancel.textContent=tr('directCancelEdit');
+    cancel.addEventListener('click',()=>stopPrivateEdit());
+    form.appendChild(cancel);
+  }
+  const originalRenderGlobalChat=renderGlobalChat;
+  renderGlobalChat=function(){
+    const result=originalRenderGlobalChat.apply(this,arguments);
+    addPrivateEditControls();
+    return result;
+  };
+  // The document capture handler runs ahead of the original Send handler.
+  document.addEventListener('submit',function(event){
+    if(event.target?.id!=='globalChatForm'||!editing)return;
+    if(activePrivateChat()!==editing.user){editing=null;return;}
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const input=document.getElementById('globalChatInput');
+    const text=String(input?.value||'').trim();
+    if(!text)return;
+    const message=getDirectChatThread(editing.user).find(row=>row.id===editing.id);
+    if(!message||message.sender!==me?.u){showRequirementToast(tr('directEditOwnOnly'));stopPrivateEdit();return;}
+    if(!privateMessageEditable(message)){showRequirementToast(tr('directEditExpired'));stopPrivateEdit();return;}
+    const threadKey=directChatThreadId(me.u,editing.user);
+    if(!clCommitChatMessage('direct',threadKey,{text,editedAt:Date.now(),editedTime:nowStamp()},editing.id))return;
+    editing=null;
+    clFinishChatSend(input,()=>renderGlobalChat(),'globalChatInput');
+  },true);
+  if(typeof window.startGlobalReply==='function'){
+    const originalStartGlobalReply=window.startGlobalReply;
+    window.startGlobalReply=function(){
+      if(editing){editing=null;renderGlobalChat();}
+      return originalStartGlobalReply.apply(this,arguments);
+    };
+  }
+  window.CargoLinkV4ChatMenuAudit={positionVisibleChatMenu};
+})();
+</script>
+
 </body>
 </html>
